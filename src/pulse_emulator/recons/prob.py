@@ -4,7 +4,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import convolve
 from scipy.signal.windows import tukey
-from scipy.special import logsumexp
+from scipy.special import i0e, logsumexp
 
 from pulse_emulator.data.input_formating import event_swf_time, make_input_array
 from pulse_emulator.recons.prior import (
@@ -395,6 +395,71 @@ def match_filtering_interf_marginalized(voltage_traces_f_samples, t_swf, ctx, lo
     # ])
     # return logsumexp(lls + log_weights)
 
+
+#######################################################
+###### RICE AMPLITUDE LIKELIHOOD (whitened traces)
+#######################################################
+
+def _whitened_envelope(traces_f, ctx):
+    """Hilbert envelope of the whitened traces, in units of the whitened noise std.
+
+    traces_f : (n_du, n_pol, n_freq), continuous-FT convention (rfft * dt), like ctx.measured_fft.
+    returns  : (n_du, n_pol, N)
+
+    u_k = x_k sqrt(df / psd_k) is white: with psd = mean |rfft(noise) dt|^2 / T, E|u_k|^2 = 1.
+    A bin with psd = inf gives u_k = 0, so the band-pass and the killed channels act here as in
+    the matched filter. The analytic signal z(t) = sum_k u_k e^{2i pi k t / N} has a real part of
+    variance sum_k E|u_k|^2 / 2 = n_bins / 2 (Parseval, n_bins = number of finite-PSD bins of the
+    channel); dividing by sqrt(n_bins / 2) gives a noise std of 1 on every channel.
+    """
+    N = ctx.measured_trimmed.shape[-1]
+    psd = _thinned_psd(traces_f.shape[-1], ctx)                       # (n_du, n_pol, n_freq)
+    sigma = np.sqrt(np.maximum(np.isfinite(psd).sum(axis=-1, keepdims=True), 1) / 2)
+    u = traces_f * np.sqrt(1 / (ctx.duration * psd))                  # df = 1 / duration
+    return np.abs(np.fft.ifft(u, n=N, axis=-1)) * N / sigma
+
+
+def _rice_logpdf(A, nu):
+    """log Rice(A | nu, sigma=1), without the -log A term (it does not depend on the model).
+    -(A² + nu²)/2 + log I0(A nu) = -(A - nu)²/2 + log i0e(A nu)."""
+    return -0.5 * (A - nu) ** 2 + np.log(i0e(A * nu))
+
+
+def amplitude_indep(voltage_traces_f, ctx):
+    """Rice log-likelihood of the peak whitened amplitude of each channel, summed over channels and DUs.
+    No timing: each channel is compared on its own maximum. A channel with A = nu = 0 (killed) gives 0."""
+    A = _whitened_envelope(ctx.measured_fft, ctx).max(axis=-1)       # (n_du, n_pol)
+    nu = _whitened_envelope(voltage_traces_f, ctx).max(axis=-1)
+    return _rice_logpdf(A, nu).sum()
+
+
+def amplitude_interf(voltage_traces_f, t_swf, ctx):
+    """amplitude_indep + a Gaussian log-likelihood of the peak times of the DUs.
+
+    Peak time of a DU: the shift s_i (samples) of maximal correlation between the whitened data and
+    emulator, summed over the channels. With the alignment of the interferometric matched filter
+    (`_interf_align`), t_i = s_i + (t_swf_i - t_meas_i) fs is the same for every DU when the model is right.
+    Its error is sigma_i^2 = 1 / (4 pi^2 sum_{pol,k} (k/N)^2 |u_k|^2)   (Cramér-Rao, from the whitened
+    emulator; large at low SNR) + (ctx.sigma_t fs)^2   (jitter + SWF uncertainty).
+    The common time offset is marginalised analytically (flat prior).
+    """
+    ll_amp = amplitude_indep(voltage_traces_f, ctx)
+
+    N = ctx.measured_trimmed.shape[-1]
+    s = (_matched_filter_correlations(voltage_traces_f, ctx).argmax(axis=-1) + N // 2) % N - N // 2
+    t = s + (t_swf - ctx.times_noisy_centered) * ctx.fs_ds          # (n_du,) samples
+
+    psd = _thinned_psd(voltage_traces_f.shape[-1], ctx)
+    k = np.arange(voltage_traces_f.shape[-1]) / N                    # cycles per sample
+    fisher = 4 * np.pi**2 * np.sum(k**2 * np.abs(voltage_traces_f)**2 / (ctx.duration * psd), axis=(-2, -1))
+    w = fisher / (1 + (ctx.sigma_t * ctx.fs_ds)**2 * fisher)       # 1 / sigma_i^2, 0 for a DU with no signal
+    use = w > 0
+    t, w = t[use], w[use]
+    t_mean = np.sum(w * t) / np.sum(w)
+    ll_time = (-0.5 * np.sum(w * (t - t_mean)**2) + 0.5 * np.sum(np.log(w)) - 0.5 * np.log(np.sum(w))
+               - 0.5 * (len(w) - 1) * np.log(2 * np.pi))
+    return ll_amp + ll_time
+
 def log_likelihood_matched_filtering_indep(params, ctx, smear=None, per_channel=False):
     dt = 1/ctx.fs_ds
     values, antenna_pos, xmax_shifted = apply_shift(params, ctx)
@@ -610,6 +675,54 @@ log_likelihood_matched_filtering_indep_channel_marginalized_vect = functools.par
     log_likelihood_matched_filtering_indep_marginalized_vect, per_channel=True)
 
 
+def log_likelihood_amplitude_rice(params, ctx, smear=None, interf=False):
+    """Rice amplitude likelihood on the whitened traces: amplitude_indep, or amplitude_interf if interf."""
+    dt = 1/ctx.fs_ds
+    values, antenna_pos, xmax_shifted = apply_shift(params, ctx)
+    input_arr, (k, kxB_loc, kxkxB) = make_input_array(values, ctx.config_inputs)
+    voltage_traces_f = predict_voltage(input_arr, kxB_loc, antenna_pos, xmax_shifted[0],
+                                       ctx.model, ctx.fs_ds, ctx.t_SN, ctx.t_EW, ctx.t_Z, ctx.tf,
+                                       duration=ctx.duration, compute_td=False,
+                                       slope_offset=ctx.slope_offset) * dt
+    if not interf:
+        return amplitude_indep(voltage_traces_f, ctx)
+    n_effs = input_arr[:, ctx.n_eff_idx] + 1 if ctx.has_n_eff else None
+    t_swf = event_swf_time(xmax_shifted[0], antenna_pos, n_effs=n_effs)
+    return amplitude_interf(voltage_traces_f, t_swf - t_swf.mean(), ctx)
+
+
+def log_likelihood_amplitude_rice_vect(params, ctx, smear=None, batch_size=None, interf=False):
+    """Batched log_likelihood_amplitude_rice; see `log_likelihood_matched_filtering_interf_vect` for batch_size."""
+    dt = 1/ctx.fs_ds
+    params = params.reshape(-1, params.shape[-1])
+    n_batch = len(params)
+    n_dus = len(ctx.du_pos)
+    chunk = batch_size or n_batch
+
+    log_probas_total = np.zeros(n_batch)
+    for start in range(0, n_batch, chunk):
+        voltage_traces_predicted_f, Xmax_cand, full_input_arrays, _ = pred_voltage_vect(
+            params[start:start + chunk], ctx, compute_td=False, slope_offset=ctx.slope_offset
+        )
+        voltage_traces_predicted_f = voltage_traces_predicted_f * dt
+        full_neffs = full_input_arrays[:, ctx.n_eff_idx] + 1 if ctx.has_n_eff else None
+        for j in range(len(Xmax_cand)):
+            voltage_traces_f = voltage_traces_predicted_f[j*n_dus:(j+1)*n_dus]
+            if not interf:
+                log_probas_total[start + j] = amplitude_indep(voltage_traces_f, ctx)
+                continue
+            n_effs = None if full_neffs is None else full_neffs[j*n_dus:(j+1)*n_dus]
+            t_swf = event_swf_time(Xmax_cand[j], ctx.du_pos, n_effs=n_effs)
+            log_probas_total[start + j] = amplitude_interf(voltage_traces_f, t_swf - t_swf.mean(), ctx)
+    return log_probas_total
+
+
+log_likelihood_amplitude_indep = functools.partial(log_likelihood_amplitude_rice, interf=False)
+log_likelihood_amplitude_indep_vect = functools.partial(log_likelihood_amplitude_rice_vect, interf=False)
+log_likelihood_amplitude_interf = functools.partial(log_likelihood_amplitude_rice, interf=True)
+log_likelihood_amplitude_interf_vect = functools.partial(log_likelihood_amplitude_rice_vect, interf=True)
+
+
 def log_prob(
     params,
     ctx,
@@ -643,6 +756,9 @@ def log_prob(
         ('pulse', 'hybrid' and 'matched_filtering_high_snr' are not available).
         indep: each DU takes its own best time shift; indep_channel: each
         channel of each DU takes its own best time shift.
+        'amplitude_indep': Rice likelihood of the peak whitened amplitude of each
+        channel; 'amplitude_interf': the same plus the DU peak times (max of the
+        correlation) against the SWF times. ('amplitude' is the older Gaussian one.)
         If None, use ctx.likelihood_type when present, otherwise 'pulse'.
     likelihood_func : callable or None
         Custom likelihood function. If provided, it overrides likelihood_type.
@@ -707,6 +823,13 @@ def log_prob(
         elif likelihood_type == 'amplitude':
             likelihood_func = log_likelihood_amplitude
             likelihood_is_vectorized = False
+        elif likelihood_type in ('amplitude_indep', 'amplitude_interf'):
+            interf = likelihood_type == 'amplitude_interf'
+            likelihood_func = functools.partial(
+                log_likelihood_amplitude_rice_vect if vectorized else log_likelihood_amplitude_rice, interf=interf)
+            likelihood_is_vectorized = vectorized
+            if vectorized and config_batch_size is not None:
+                likelihood_func = functools.partial(likelihood_func, batch_size=config_batch_size)
         elif likelihood_type == 'matched_filtering_high_snr':
             raise NotImplementedError("Matched filtering high SNR likelihood is not implemented yet.")
         elif likelihood_type == 'matched_filtering':
