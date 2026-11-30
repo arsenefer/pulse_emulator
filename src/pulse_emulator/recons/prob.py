@@ -419,10 +419,15 @@ def _whitened_envelope(traces_f, ctx):
     return np.abs(np.fft.ifft(u, n=N, axis=-1)) * N / sigma
 
 
-def _rice_logpdf(A, nu):
-    """log Rice(A | nu, sigma=1), without the -log A term (it does not depend on the model).
-    -(A² + nu²)/2 + log I0(A nu) = -(A - nu)²/2 + log i0e(A nu)."""
-    return -0.5 * (A - nu) ** 2 + np.log(i0e(A * nu))
+
+def _rice_logpdf(A, nu, smearing=0.0):
+    """log Rice(A | nu, sigma), sigma^2 = 1 + (smearing nu)^2: noise (std 1 after whitening) plus a relative
+    emulator error `smearing` on the amplitude. Without the -log A term (it does not depend on the model):
+    -log sigma² - (A² + nu²)/(2 sigma²) + log I0(A nu / sigma²) = -log sigma² - (A - nu)²/(2 sigma²) + log i0e(A nu / sigma²).
+    sigma from the emulated nu (not the measured A): with A, upward fluctuations get a larger sigma and the fit is
+    pulled low (-2.5 % on nu at smearing 0.1, high SNR); with nu the -log sigma² term must be kept."""
+    sigma2 = 1 + (smearing * nu) ** 2
+    return -np.log(sigma2) - 0.5 * (A - nu) ** 2 / sigma2 + np.log(i0e(A * nu / sigma2))
 
 
 def amplitude_indep(voltage_traces_f, ctx):
@@ -430,7 +435,7 @@ def amplitude_indep(voltage_traces_f, ctx):
     No timing: each channel is compared on its own maximum. A channel with A = nu = 0 (killed) gives 0."""
     A = _whitened_envelope(ctx.measured_fft, ctx).max(axis=-1)       # (n_du, n_pol)
     nu = _whitened_envelope(voltage_traces_f, ctx).max(axis=-1)
-    return _rice_logpdf(A, nu).sum()
+    return _rice_logpdf(A, nu, smearing=ctx.smearing).sum()
 
 
 def amplitude_interf(voltage_traces_f, t_swf, ctx):
