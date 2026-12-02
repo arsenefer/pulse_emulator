@@ -1,5 +1,4 @@
 import numpy as np
-from sklearn.preprocessing import PolynomialFeatures
 
 from pulse_emulator.utils import R2D, sph2cart
 
@@ -110,9 +109,11 @@ def log_xmax_prior_batch(theta, xmax_dist, calibration_factor = 1.1):
     uncertainty_coefficients = np.array([1993.461717, 2383.236557, 388.234691])
     uncertainty_intercept = 1704.3204538846257
     
-    x = np.log(np.cos(theta))
-    poly = PolynomialFeatures(degree=3,include_bias=False)
-    x_poly = poly.fit_transform(x.reshape(-1, 1))
+    # [x, x^2, x^3] (= PolynomialFeatures(degree=3, include_bias=False)), but NaN-tolerant: MCMC walkers past the
+    # horizon (cos theta < 0) give NaN here, which log_prior_bricolage turns into -inf.
+    with np.errstate(invalid='ignore', divide='ignore'):
+        x = np.log(np.cos(theta))
+    x_poly = np.column_stack([x, x**2, x**3])
     dist_pred = (np.dot(x_poly, mean_coefficients) + mean_intercept)**2
 
     pred_abs_residual = np.clip(
@@ -170,6 +171,7 @@ def log_prior_bricolage(x_batch, ctx):
         raise
 
     result = np.atleast_1d(lp_omega + lp_xmax + lp_bounds + lp_solidangle)
+    result = np.where(np.isnan(result), -np.inf, result)      # out of the physical range (e.g. walkers past the horizon)
     # if len(x_batch) >1:
     #     print(x_batch[:5])
     #     print(result[:5])
